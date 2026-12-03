@@ -6,8 +6,8 @@ import urllib.parse
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 
 NANTES_LAT = 47.2184
 NANTES_LON = -1.5536
