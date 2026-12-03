@@ -11,7 +11,7 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 
 NANTES_LAT = 47.2184
 NANTES_LON = -1.5536
-RAYON_KM = 50
+RAYON_KM = 20
 
 FICHIER_ETAT = "beluga_state.json"
 
