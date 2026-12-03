@@ -1,0 +1,51 @@
+name: Surveillance Beluga Nantes
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+
+  workflow_dispatch:
+    inputs:
+      test_telegram:
+        description: 'Envoyer une notification de test'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beluga-monitor
+  cancel-in-progress: false
+
+jobs:
+  surveillance:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Recuperation du projet
+        uses: actions/checkout@v4
+
+      - name: Installation de Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Detection des Beluga
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_TELEGRAM: ${{ inputs.test_telegram }}
+        run: python beluga.py
+
+      - name: Sauvegarde des avions detectes
+        run: |
+          git config user.name "Beluga Bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -f beluga_state.json ]; then
+            git add beluga_state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Actualisation des Beluga"
+              git push
+            fi
+          fi
