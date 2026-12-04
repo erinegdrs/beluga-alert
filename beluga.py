@@ -3,6 +3,7 @@ import json
 import math
 import urllib.request
 import urllib.parse
+import urllib.error
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -11,7 +12,7 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 
 NANTES_LAT = 47.2184
 NANTES_LON = -1.5536
-RAYON_KM = 50
+RAYON_KM = 80
 
 FICHIER_ETAT = "beluga_state.json"
 
@@ -20,6 +21,10 @@ TYPES_BELUGA = {
     "A3ST": "Airbus Beluga ST"
 }
 
+
+# ==========================================
+# CALCUL DE LA DISTANCE
+# ==========================================
 
 def distance_km(lat, lon):
     dlat = math.radians(lat - NANTES_LAT)
@@ -32,27 +37,45 @@ def distance_km(lat, lon):
         * math.sin(dlon / 2) ** 2
     )
 
-    return 6371 * 2 * math.asin(math.sqrt(a))
+    return 6371 * 2 * math.asin(math.sqrt(min(1, a)))
+
+
+# ==========================================
+# REQUETES API
+# ==========================================
+
+def api_json(url, timeout=15):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "BelugaNantesAlert/1.0",
+            "Accept": "application/json"
+        }
+    )
+
+    with urllib.request.urlopen(
+        request, timeout=timeout
+    ) as response:
+        return json.load(response)
+
+
+# ==========================================
+# DEPART ET DESTINATION
+# ==========================================
 
 def obtenir_itineraire(vol):
     if not vol or vol == "Inconnu":
         return "Non renseigné", "Non renseignée"
 
     try:
-        callsign = urllib.parse.quote(vol.strip().upper(), safe="")
+        callsign = urllib.parse.quote(
+            vol.strip().upper(),
+            safe=""
+        )
 
         url = f"https://api.adsbdb.com/v0/callsign/{callsign}"
 
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "BelugaNantesAlert/1.0",
-                "Accept": "application/json"
-            }
-        )
-
-        with urllib.request.urlopen(request, timeout=5) as response:
-            data = json.load(response)
+        data = api_json(url, timeout=5)
 
         route = (
             data.get("response", {}).get("flightroute")
@@ -77,163 +100,288 @@ def obtenir_itineraire(vol):
                 or "?"
             )
 
-            return f"{ville}, {pays} ({code})"
+            if pays:
+                return f"{ville}, {pays} ({code})"
+
+            return f"{ville} ({code})"
 
         return (
             aeroport(route.get("origin")),
             aeroport(route.get("destination"))
         )
 
-    except Exception:
+    except Exception as error:
+        print(
+            f"Itinéraire indisponible pour {vol} : "
+            f"{type(error).__name__}"
+        )
+
         return "Non renseigné", "Non renseignée"
+
+
+# ==========================================
+# NOTIFICATIONS TELEGRAM
+# ==========================================
 
 def envoyer_telegram(message):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
     data = urllib.parse.urlencode({
         "chat_id": CHAT_ID,
-        "text": message
+        "text": message,
+        "disable_web_page_preview": "true"
     }).encode()
 
-    with urllib.request.urlopen(url, data=data, timeout=30) as response:
-        return json.load(response)
+    with urllib.request.urlopen(
+        url, data=data, timeout=30
+    ) as response:
+        resultat = json.load(response)
+
+    if not resultat.get("ok"):
+        raise RuntimeError("Erreur Telegram")
+
+    return resultat
 
 
-if os.environ.get("TEST_TELEGRAM") == "true":
-    envoyer_telegram(
-        "✅ Ton système d'alerte Beluga Nantes fonctionne !"
-    )
-    exit(0)
+# ==========================================
+# RECUPERATION DES AVIONS
+# ==========================================
+
+def recuperer_avions():
+    rayon_nm = math.ceil(RAYON_KM / 1.852) + 2
+
+    sources = [
+        (
+            "ADSB.lol",
+            f"https://api.adsb.lol/v2/point/"
+            f"{NANTES_LAT}/{NANTES_LON}/{rayon_nm}"
+        ),
+        (
+            "Airplanes.live",
+            f"https://api.airplanes.live/v2/point/"
+            f"{NANTES_LAT}/{NANTES_LON}/{rayon_nm}"
+        )
+    ]
+
+    erreurs = []
+
+    for nom, url in sources:
+        try:
+            donnees = api_json(url, timeout=20)
+
+            avions = donnees.get("ac")
+
+            if isinstance(avions, list):
+                print(
+                    f"{nom} : {len(avions)} avions récupérés."
+                )
+
+                return avions
+
+            erreurs.append(f"{nom} : format invalide")
+
+        except urllib.error.HTTPError as error:
+            erreurs.append(f"{nom} : HTTP {error.code}")
+
+        except urllib.error.URLError as error:
+            erreurs.append(f"{nom} : {error.reason}")
+
+        except Exception as error:
+            erreurs.append(
+                f"{nom} : {type(error).__name__}"
+            )
+
+    raise RuntimeError(" / ".join(erreurs))
 
 
-if os.path.exists(FICHIER_ETAT):
-    with open(FICHIER_ETAT, "r") as fichier:
-        anciens_avions = set(json.load(fichier))
-else:
-    anciens_avions = set()
+# ==========================================
+# PROGRAMME PRINCIPAL
+# ==========================================
 
+def main():
 
-url = (
-    "https://api.adsb.lol/v2/point/"
-    f"{NANTES_LAT}/{NANTES_LON}/35"
-)
+    if os.environ.get("TEST_TELEGRAM") == "true":
+        envoyer_telegram(
+            "✅ Ton système d'alerte Beluga Nantes fonctionne !"
+        )
+        return
 
-request = urllib.request.Request(
-    url,
-    headers={"User-Agent": "BelugaNantesAlert/1.0"}
-)
-
-with urllib.request.urlopen(request, timeout=30) as response:
-    donnees = json.load(response)
-
-
-avions_actuels = set()
-
-for avion in donnees.get("ac", []):
-
-    type_avion = avion.get("t")
-
-    if type_avion not in TYPES_BELUGA:
-        continue
-
-    lat = avion.get("lat")
-    lon = avion.get("lon")
-    identifiant = avion.get("hex")
-
-    if lat is None or lon is None or not identifiant:
-        continue
-
-    distance = distance_km(lat, lon)
-
-    if distance > RAYON_KM:
-        continue
-
-    avions_actuels.add(identifiant)
-
-    if identifiant in anciens_avions:
-        continue
-
-    altitude = avion.get("alt_baro")
-
-    if isinstance(altitude, (int, float)):
-        altitude = f"{round(altitude * 0.3048)} m"
-    elif altitude == "ground":
-        altitude = "Au sol"
+    if os.path.exists(FICHIER_ETAT):
+        with open(
+            FICHIER_ETAT, "r", encoding="utf-8"
+        ) as fichier:
+            anciens_avions = set(json.load(fichier))
     else:
-        altitude = "Inconnue"
+        anciens_avions = set()
 
-    heure = datetime.now(
-        ZoneInfo("Europe/Paris")
-    ).strftime("%H:%M")
+    avions = recuperer_avions()
 
-    immatriculation = avion.get("r") or "Inconnue"
-    vol = (avion.get("flight") or "").strip() or "Inconnu"
+    avions_actuels = set()
+
+    for avion in avions:
+
+        type_avion = avion.get("t")
+
+        if type_avion not in TYPES_BELUGA:
+            continue
+
+        lat = avion.get("lat")
+        lon = avion.get("lon")
+        identifiant = avion.get("hex")
+
+        if not isinstance(lat, (int, float)):
+            continue
+
+        if not isinstance(lon, (int, float)):
+            continue
+
+        if not identifiant:
+            continue
+
+        if (avion.get("seen_pos") or 0) > 60:
+            continue
+
+        distance = distance_km(lat, lon)
+
+        print(
+            f"Beluga détecté : {identifiant}, "
+            f"distance : {distance:.1f} km"
+        )
+
+        if distance > RAYON_KM:
+            continue
+
+        if identifiant in avions_actuels:
+            continue
+
+        avions_actuels.add(identifiant)
+
+        # Evite les notifications répétées
+        if identifiant in anciens_avions:
+            print("Beluga déjà signalé.")
+            continue
+
+        # Immatriculation et numéro de vol
+
+        immatriculation = (
+            avion.get("r") or "Inconnue"
+        )
+
+        vol = (
+            (avion.get("flight") or "").strip()
+            or "Inconnu"
+        )
+
+        # Départ et destination
 
         depart, destination = obtenir_itineraire(vol)
 
-    altitude_brute = avion.get("alt_baro")
+        # Altitude et distance réelle estimée
 
-    if isinstance(altitude_brute, (int, float)):
-        altitude_km = altitude_brute * 0.3048 / 1000
+        altitude_brute = avion.get("alt_baro")
 
-        distance_reelle = math.sqrt(
-            distance ** 2 + altitude_km ** 2
-        )
+        if isinstance(altitude_brute, (int, float)):
 
-        distance_reelle = f"{distance_reelle:.1f} km"
+            altitude_metres = altitude_brute * 0.3048
 
-    elif altitude_brute == "ground":
-        distance_reelle = f"{distance:.1f} km"
+            altitude = f"{round(altitude_metres)} m"
 
-    else:
-        distance_reelle = "Inconnue"
+            altitude_km = altitude_metres / 1000
 
-    vitesse = avion.get("gs")
+            distance_reelle = math.sqrt(
+                distance ** 2 + altitude_km ** 2
+            )
 
-    if isinstance(vitesse, (int, float)):
-        vitesse = f"{round(vitesse * 1.852)} km/h"
-    else:
-        vitesse = "Inconnue"
+            distance_reelle = f"{distance_reelle:.1f} km"
 
-    directions = [
-        "Nord", "Nord-Est", "Est", "Sud-Est",
-        "Sud", "Sud-Ouest", "Ouest", "Nord-Ouest"
-    ]
+        elif altitude_brute == "ground":
 
-    track = avion.get("track")
+            altitude = "Au sol"
 
-    if isinstance(track, (int, float)):
-        direction = directions[round(track / 45) % 8]
-    else:
-        direction = "Inconnue"
+            distance_reelle = f"{distance:.1f} km"
+
+        else:
+
+            altitude = "Inconnue"
+
+            distance_reelle = "Inconnue"
+
+        # Vitesse
+
+        vitesse = avion.get("gs")
+
+        if isinstance(vitesse, (int, float)):
+            vitesse = f"{round(vitesse * 1.852)} km/h"
+        else:
+            vitesse = "Inconnue"
+
+        # Direction
+
+        directions = [
+            "Nord",
+            "Nord-Est",
+            "Est",
+            "Sud-Est",
+            "Sud",
+            "Sud-Ouest",
+            "Ouest",
+            "Nord-Ouest"
+        ]
+
+        track = avion.get("track")
+
+        if isinstance(track, (int, float)):
+            direction = directions[round(track / 45) % 8]
+        else:
+            direction = "Inconnue"
+
+        # Heure française
+
+        heure = datetime.now(
+            ZoneInfo("Europe/Paris")
+        ).strftime("%H:%M")
+
+        # Message Telegram
 
         message = (
-        "🚨 ALERTE BELUGA NANTES 🚨\n\n"
+            "🚨 ALERTE BELUGA NANTES 🚨\n\n"
 
-        f"✈️ {TYPES_BELUGA[type_avion]}\n"
-        "🏢 Compagnie : Airbus Transport International\n"
-        f"🛩 Immatriculation : {immatriculation}\n"
-        f"🔎 Vol : {vol}\n\n"
+            f"✈️ {TYPES_BELUGA[type_avion]}\n"
+            "🏢 Compagnie : Airbus Transport International\n"
+            f"🛩 Immatriculation : {immatriculation}\n"
+            f"🔎 Vol : {vol}\n\n"
 
-        f"🛫 Départ : {depart}\n"
-        f"🛬 Destination : {destination}\n\n"
+            f"🛫 Départ : {depart}\n"
+            f"🛬 Destination : {destination}\n\n"
 
-        f"📍 Distance au sol : {distance:.1f} km\n"
-        f"📐 Distance réelle estimée : {distance_reelle}\n"
-        f"📏 Altitude : {altitude}\n"
-        f"💨 Vitesse : {vitesse}\n"
-        f"🧭 Direction : {direction}\n"
-        f"🕒 Heure : {heure}\n\n"
+            f"📍 Distance au sol : {distance:.1f} km\n"
+            f"📐 Distance réelle estimée : {distance_reelle}\n"
+            f"📏 Altitude : {altitude}\n"
+            f"💨 Vitesse : {vitesse}\n"
+            f"🧭 Direction : {direction}\n"
+            f"🕒 Heure : {heure}\n\n"
 
-        "Un Beluga est dans la zone de Nantes !\n\n"
+            f"Un Beluga est à moins de {RAYON_KM} km de Nantes !\n\n"
 
-        f"🗺 https://globe.adsb.lol/?icao={identifiant}"
+            f"🗺 https://globe.adsb.lol/?icao={identifiant}"
+        )
+
+        envoyer_telegram(message)
+
+        print("Notification Telegram envoyée.")
+
+    # Sauvegarde des Beluga déjà signalés
+
+    with open(
+        FICHIER_ETAT, "w", encoding="utf-8"
+    ) as fichier:
+        json.dump(sorted(avions_actuels), fichier)
+
+    print(
+        f"Vérification terminée : "
+        f"{len(avions_actuels)} Beluga détecté(s)."
     )
 
-    envoyer_telegram(message)
 
-
-with open(FICHIER_ETAT, "w") as fichier:
-    json.dump(sorted(avions_actuels), fichier)
-
-print(f"Vérification terminée : {len(avions_actuels)} Beluga détecté(s).")
+if __name__ == "__main__":
+    main()
