@@ -34,6 +34,58 @@ def distance_km(lat, lon):
 
     return 6371 * 2 * math.asin(math.sqrt(a))
 
+def obtenir_itineraire(vol):
+    if not vol or vol == "Inconnu":
+        return "Non renseigné", "Non renseignée"
+
+    try:
+        callsign = urllib.parse.quote(vol.strip().upper(), safe="")
+
+        url = f"https://api.adsbdb.com/v0/callsign/{callsign}"
+
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "BelugaNantesAlert/1.0",
+                "Accept": "application/json"
+            }
+        )
+
+        with urllib.request.urlopen(request, timeout=5) as response:
+            data = json.load(response)
+
+        route = (
+            data.get("response", {}).get("flightroute")
+            or {}
+        )
+
+        def aeroport(info):
+            if not info:
+                return "Non renseigné"
+
+            ville = (
+                info.get("municipality")
+                or info.get("name")
+                or "Inconnu"
+            )
+
+            pays = info.get("country_name") or ""
+
+            code = (
+                info.get("iata_code")
+                or info.get("icao_code")
+                or "?"
+            )
+
+            return f"{ville}, {pays} ({code})"
+
+        return (
+            aeroport(route.get("origin")),
+            aeroport(route.get("destination"))
+        )
+
+    except Exception:
+        return "Non renseigné", "Non renseignée"
 
 def envoyer_telegram(message):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
@@ -117,15 +169,64 @@ for avion in donnees.get("ac", []):
     immatriculation = avion.get("r") or "Inconnue"
     vol = (avion.get("flight") or "").strip() or "Inconnu"
 
-    message = (
+        depart, destination = obtenir_itineraire(vol)
+
+    altitude_brute = avion.get("alt_baro")
+
+    if isinstance(altitude_brute, (int, float)):
+        altitude_km = altitude_brute * 0.3048 / 1000
+
+        distance_reelle = math.sqrt(
+            distance ** 2 + altitude_km ** 2
+        )
+
+        distance_reelle = f"{distance_reelle:.1f} km"
+
+    elif altitude_brute == "ground":
+        distance_reelle = f"{distance:.1f} km"
+
+    else:
+        distance_reelle = "Inconnue"
+
+    vitesse = avion.get("gs")
+
+    if isinstance(vitesse, (int, float)):
+        vitesse = f"{round(vitesse * 1.852)} km/h"
+    else:
+        vitesse = "Inconnue"
+
+    directions = [
+        "Nord", "Nord-Est", "Est", "Sud-Est",
+        "Sud", "Sud-Ouest", "Ouest", "Nord-Ouest"
+    ]
+
+    track = avion.get("track")
+
+    if isinstance(track, (int, float)):
+        direction = directions[round(track / 45) % 8]
+    else:
+        direction = "Inconnue"
+
+        message = (
         "🚨 ALERTE BELUGA NANTES 🚨\n\n"
+
         f"✈️ {TYPES_BELUGA[type_avion]}\n"
-        f"📍 Distance de Nantes : {distance:.1f} km\n"
-        f"📏 Altitude : {altitude}\n"
+        "🏢 Compagnie : Airbus Transport International\n"
         f"🛩 Immatriculation : {immatriculation}\n"
-        f"🔎 Vol : {vol}\n"
+        f"🔎 Vol : {vol}\n\n"
+
+        f"🛫 Départ : {depart}\n"
+        f"🛬 Destination : {destination}\n\n"
+
+        f"📍 Distance au sol : {distance:.1f} km\n"
+        f"📐 Distance réelle estimée : {distance_reelle}\n"
+        f"📏 Altitude : {altitude}\n"
+        f"💨 Vitesse : {vitesse}\n"
+        f"🧭 Direction : {direction}\n"
         f"🕒 Heure : {heure}\n\n"
+
         "Un Beluga est dans la zone de Nantes !\n\n"
+
         f"🗺 https://globe.adsb.lol/?icao={identifiant}"
     )
 
